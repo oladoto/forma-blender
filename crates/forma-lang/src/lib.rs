@@ -79,9 +79,9 @@ Primitives (`at=(x,y,z)` or `[(x,y,z),...]`; `z0=Z` sets bottom):
 Ops (`|` or `op(m,...)`; `add`/`cut` take `at=(x,y,z)` or `[...]`):
 - `add(b, at=)` | `cut(b, at=)` | `intersect(b)` | `mirror(x|y|z)` | `shell(t, open_top=true)` | `subsurf(levels=1, crease=false)`
 - `bevel(edges, w, segs=1)` (vertical|top_rim|bottom_rim|outer_rim|sharp|all) | `extrude(faces, d)` | `inset(faces, amt, depth=0)`
-- `move(x,y,z)` | `rot(rx,ry,rz)` | `scale(sx,sy,sz)` | `align(x|y|z, min|center|max, val)` | `on(base)` | `align_z0(z)`
-- `mat(name, color=(r,g,b), metallic=0.1, roughness=0.5)` | `color(r,g,b)` | `clearance(a,b)` | `section(p,z)`
-More: `inspect(topic="deform|curves|uv|remesh|scene")`"#;
+- `move(x,y,z)` | `rot(rx,ry,rz, pivot=)` | `scale(sx,sy,sz, pivot=)` (pivot: origin(default)|center|base|(x,y,z)) | `align(x|y|z, min|center|max, val)` | `on(base)` | `align_z0(z)`
+- `mat(name, color=(r,g,b), metallic=0.1, roughness=0.5, alpha=1)` (alpha<1 = glass/transparent; parts keep their own mat when joined with `add`) | `color(r,g,b)` | `clearance(a,b)` | `section(p,z)`
+More: `inspect(topic="deform|curves|uv|remesh|scene|blender")`"#;
 
 /// Progressive on-demand Tier-1 domain specs (paid 0 tokens unless requested!).
 pub fn spec_topic(topic: &str) -> Result<&'static str, String> {
@@ -116,7 +116,14 @@ pub fn spec_topic(topic: &str) -> Result<&'static str, String> {
             "Forma-Pipe // Multi-Object glTF Scene Graph:\n\
              - Pass `scene: true` to MCP `export` or `--scene` to `forma eval --out scene.glb` to export all named parts as separate glTF 2.0 nodes with shared Arc<PolyMesh> instancing."
         ),
-        other => Err(format!("unknown spec topic '{other}' (valid: deform, curves, uv, remesh, scene)")),
+        "blender" | "export" => Ok(
+            "Forma-Pipe // Blender interop & export:
+             - Export `.glb` (Blender imports natively, PBR + alpha), `.obj`, `.stl`, `.3mf`, `.step`
+             - Export `.py` = standalone bpy script (`blender -b -P x.py`): mesh + Principled materials incl. alpha, no Blender needed to generate it
+             - Export `.blend` runs Blender if on PATH/BLENDER_BIN, else writes `<name>.blend.py` instead
+             - Blender -> Forma: Boolean=`add|cut|intersect` | Bevel=`bevel` | Subdivision=`subsurf` | Solidify=`solidify` | Mirror=`mirror` | Array=`pattern_linear|pattern_radial` | Simple Deform=`deform` | Decimate=`decimate` | Remesh=`remesh` | Shade Smooth=`smooth` | Set Origin=`rot/scale(pivot=)` | Material=`mat(alpha=)`"
+        ),
+        other => Err(format!("unknown spec topic '{other}' (valid: deform, curves, uv, remesh, scene, blender)")),
     }
 }
 

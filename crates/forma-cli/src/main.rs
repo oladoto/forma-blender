@@ -34,29 +34,35 @@ fn export_with_blend_bridge(scene: &Scene, out: &PathBuf) -> Result<(), String> 
         .map(|s| s.to_lowercase())
         .unwrap_or_default();
     if ext == "blend" {
-        let tmp_glb = out.with_extension("tmp_forma.glb");
-        scene.export(&tmp_glb, None).map_err(|e| e.to_string())?;
-        let blender = std::env::var("BLENDER_BIN")
-            .unwrap_or_else(|_| "/Applications/Blender.app/Contents/MacOS/Blender".into());
-        let py = format!(
-            "import bpy; bpy.ops.wm.read_factory_settings(use_empty=True); \
-             bpy.ops.import_scene.gltf(filepath={:?}); \
-             bpy.ops.wm.save_as_mainfile(filepath={:?})",
-            tmp_glb.to_string_lossy(),
-            out.to_string_lossy()
-        );
-        let status = Command::new(&blender)
-            .args(["--background", "--factory-startup", "--python-expr", &py])
-            .output()
-            .map_err(|e| format!("failed to invoke blender bridge ({blender}): {e}"))?;
-        let _ = std::fs::remove_file(&tmp_glb);
-        if !status.status.success() {
-            return Err(format!(
-                "blender .blend bridge failed: {}",
-                String::from_utf8_lossy(&status.stderr)
-            ));
+        // Build the .blend by running the generated bpy script inside Blender (keeps Z-up, shared
+        // vertices and alpha exactly; the old glTF import detour rotated models 90 degrees).
+        let script = out.with_extension("blend.py");
+        scene.export(&script, None).map_err(|e| e.to_string())?;
+        let blender = std::env::var("BLENDER_BIN").unwrap_or_else(|_| "blender".into());
+        let save = format!("import bpy; bpy.ops.wm.save_as_mainfile(filepath={:?})", out.to_string_lossy());
+        let run = Command::new(&blender)
+            .args([
+                "--background", "--factory-startup", "--python-exit-code", "1",
+                "--python-expr", "import bpy; bpy.ops.wm.read_factory_settings(use_empty=True)",
+                "--python", &script.to_string_lossy(),
+                "--python-expr", &save,
+            ])
+            .output();
+        match run {
+            Err(e) => Err(format!(
+                "blender not found ({blender}: {e}); wrote {} instead: run `blender -b -P` on it to get the .blend",
+                script.display()
+            )),
+            Ok(o) if !o.status.success() || !out.exists() => Err(format!(
+                "blender .blend bridge failed (script kept at {}): {}",
+                script.display(),
+                String::from_utf8_lossy(&o.stderr)
+            )),
+            Ok(_) => {
+                let _ = std::fs::remove_file(&script);
+                Ok(())
+            }
         }
-        Ok(())
     } else {
         scene.export(out, None).map(|_| ()).map_err(|e| e.to_string())
     }

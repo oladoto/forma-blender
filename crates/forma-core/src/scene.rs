@@ -228,7 +228,8 @@ impl Scene {
         }
         mesh.ensure_outward_winding();
         let inv = MeshInvariants::compute(&mesh);
-        if self.strict_manifold && (!inv.watertight || inv.non_manifold_edges > 0) {
+        // an empty result (e.g. A - A) is valid, not a manifold violation
+        if self.strict_manifold && !mesh.faces.is_empty() && (!inv.watertight || inv.non_manifold_edges > 0) {
             return Err(SceneError::InvariantViolation {
                 part: name,
                 reason: format!(
@@ -490,11 +491,11 @@ impl Scene {
                 if let Some(old) = prev_map.get(name) {
                     let dv = cur.volume - old.volume;
                     let df = cur.faces as i64 - old.faces as i64;
-                    if dv.abs() > 1e-4 || df != 0 {
-                        diff_parts.push(format!("{name}: vol {dv:+.3} -> {:.3} | F {df:+}", cur.volume));
+                    if dv.abs() > 1e-6 * old.volume.abs().max(1e-12) || df != 0 {
+                        diff_parts.push(format!("{name}: vol {dv:+.3e} -> {} | F {df:+}", crate::invariants::fmt_vol(cur.volume)));
                     }
                 } else {
-                    diff_parts.push(format!("+{name} (vol={:.3})", cur.volume));
+                    diff_parts.push(format!("+{name} (vol={})", crate::invariants::fmt_vol(cur.volume)));
                 }
             }
             for old_name in prev_map.keys() {

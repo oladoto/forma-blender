@@ -47,6 +47,16 @@ pub struct MeshInvariants {
     pub tags: BTreeMap<String, usize>,
 }
 
+/// Volume for agents: fixed 3 decimals normally, scientific when small (metre-scale models would print 0.000).
+pub fn fmt_vol(v: f64) -> String {
+    if v == 0.0 || v.abs() >= 0.01 { format!("{v:.3}") } else { format!("{v:.3e}") }
+}
+
+/// Length: 2 decimals normally, 4 for sub-0.1 magnitudes.
+pub fn fmt_len(v: f64) -> String {
+    if v == 0.0 || v.abs() >= 0.1 { format!("{v:.2}") } else { format!("{v:.4}") }
+}
+
 impl MeshInvariants {
     /// Sort-based, zero-HashMap invariant computation with Union-Find component counting.
     pub fn compute(mesh: &PolyMesh) -> Self {
@@ -195,28 +205,25 @@ impl MeshInvariants {
     }
 
     pub fn summary_line(&self, name: &str) -> String {
-        let wt = if self.watertight && self.consistent_winding {
+        let wt = if self.faces == 0 {
+            "EMPTY"
+        } else if self.watertight && self.consistent_winding {
             "ok"
         } else {
             "BAD"
         };
+        let l = fmt_len;
         let mut s = format!(
-            "- {name}: V={} F={} WT={wt} NM={} B={} g={} vol={:.3} bbox=[{:.2},{:.2},{:.2}]..[{:.2},{:.2},{:.2}] size=[{:.2},{:.2},{:.2}]",
+            "- {name}: V={} F={} WT={wt} NM={} B={} g={} vol={} bbox=[{},{},{}]..[{},{},{}] size=[{},{},{}]",
             self.verts,
             self.faces,
             self.non_manifold_edges,
             self.boundary_edges,
             self.genus,
-            self.volume,
-            self.bbox_min[0],
-            self.bbox_min[1],
-            self.bbox_min[2],
-            self.bbox_max[0],
-            self.bbox_max[1],
-            self.bbox_max[2],
-            self.size[0],
-            self.size[1],
-            self.size[2],
+            fmt_vol(self.volume),
+            l(self.bbox_min[0]), l(self.bbox_min[1]), l(self.bbox_min[2]),
+            l(self.bbox_max[0]), l(self.bbox_max[1]), l(self.bbox_max[2]),
+            l(self.size[0]), l(self.size[1]), l(self.size[2]),
         );
         if !self.tags.is_empty() {
             let tag_str: Vec<String> = self

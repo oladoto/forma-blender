@@ -150,6 +150,28 @@ enum Val {
     Mesh(PolyMesh),
 }
 
+/// Resolve `pivot=` for rot/scale: `origin` (default), `center` (bbox centre), `base` (bbox bottom
+/// centre) or an explicit `(x,y,z)`.
+fn pivot_point(mesh: &PolyMesh, kw: &std::collections::HashMap<String, Val>, ctx: &str) -> Result<Vec3, String> {
+    let Some(v) = kw.get("pivot").or_else(|| kw.get("about")) else {
+        return Ok(Vec3::ZERO);
+    };
+    let bb = mesh.aabb();
+    match v {
+        Val::Str(s) => match s.as_str() {
+            "origin" => Ok(Vec3::ZERO),
+            "center" | "centre" if bb.is_valid() => Ok(bb.center()),
+            "base" | "bottom" if bb.is_valid() => {
+                let c = bb.center();
+                Ok(Vec3::new(c.x, c.y, bb.min.z))
+            }
+            "center" | "centre" | "base" | "bottom" => Ok(Vec3::ZERO),
+            other => Err(format!("{ctx}: pivot '{other}' (use origin|center|base|(x,y,z))")),
+        },
+        other => other.as_vec3(ctx),
+    }
+}
+
 impl Val {
     fn as_num(&self, ctx: &str) -> Result<f64, String> {
         match self {
@@ -460,6 +482,9 @@ impl<'a> Parser<'a> {
                                 | "z"
                                 | "min"
                                 | "center"
+                                | "centre"
+                                | "base"
+                                | "origin"
                                 | "mid"
                                 | "max"
                         ) {
@@ -989,14 +1014,20 @@ impl<'a> Parser<'a> {
                 let rx = pos.first().map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.0);
                 let ry = pos.get(1).map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.0);
                 let rz = pos.get(2).map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.0);
+                let pv = pivot_point(&mesh, &kw, &ctx)?;
+                mesh.translate(-pv);
                 mesh.rotate_deg(rx, ry, rz);
+                mesh.translate(pv);
                 Ok(mesh)
             }
             "scale" => {
                 let sx = pos.first().ok_or(format!("{ctx}: missing scale"))?.as_num(&ctx)?;
                 let sy = pos.get(1).map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(sx);
                 let sz = pos.get(2).map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(sy);
+                let pv = pivot_point(&mesh, &kw, &ctx)?;
+                mesh.translate(-pv);
                 mesh.scale(Vec3::new(sx, sy, sz));
+                mesh.translate(pv);
                 Ok(mesh)
             }
             "align_z0" => {
@@ -1030,9 +1061,10 @@ impl<'a> Parser<'a> {
                 let metallic = kw.get("metallic").or_else(|| kw.get("m")).or_else(|| pos.get(2)).map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.1) as f32;
                 let roughness = kw.get("roughness").or_else(|| kw.get("r")).or_else(|| pos.get(3)).map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.5) as f32;
                 let tag_filter = kw.get("faces").or_else(|| kw.get("tag")).map(|v| v.as_str(&ctx)).transpose()?;
+                let alpha = kw.get("alpha").or_else(|| kw.get("opacity")).map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(1.0) as f32;
                 let mat = forma_core::Material {
                     name: mname,
-                    color: [col_v.x as f32, col_v.y as f32, col_v.z as f32, 1.0],
+                    color: [col_v.x as f32, col_v.y as f32, col_v.z as f32, alpha.clamp(0.0, 1.0)],
                     metallic: metallic.clamp(0.0, 1.0),
                     roughness: roughness.clamp(0.0, 1.0),
                 };

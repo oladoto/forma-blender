@@ -530,7 +530,8 @@ fn subdivide_tri_local(
             continue;
         }
         let dot_n = ta.normal.dot(tb.normal).abs();
-        if dot_n > 1.0 - 1e-6 {
+        // ~1.4e-6 rad: only truly coplanar pairs; a looser bound mis-handled tilted faces that cross
+        if dot_n > 1.0 - 1e-12 {
             if !coplanar_tris_overlap(ta, tb) {
                 continue;
             }
@@ -1599,6 +1600,10 @@ pub fn boolean_op(
         (Vec3::new(1.37e-5, -2.11e-5, 1.73e-5), 1.0 + 1.9e-5),
         (Vec3::new(-2.91e-5, 1.63e-5, -1.49e-5), 1.0 - 2.3e-5),
     ];
+    let first_empty = res.faces.is_empty();
+    // The perturbed retries can turn a correct empty result (A - A, A inside B) into a ~1e-5 sliver.
+    let min_vol = a.signed_volume().abs().min(b.signed_volume().abs());
+    let is_sliver = |m: &PolyMesh| first_empty && m.signed_volume().abs() <= 1e-3 * min_vol;
     let mut best = res;
     let mut best_bad = bad0;
 
@@ -1609,6 +1614,9 @@ pub fn boolean_op(
             *v = c + (*v - c) * sc + shift;
         }
         let (cand, bad) = run_bvh_csg(a, &bp, op, tag_str.as_deref(), op_id);
+        if is_sliver(&cand) {
+            continue;
+        }
         if bad == 0 && !cand.faces.is_empty() {
             return Ok(cand);
         }
@@ -1668,4 +1676,42 @@ pub fn boolean_batch(
         acc = boolean_op(&acc, &batch, op, b_name, op_id)?;
     }
     Ok(acc)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::primitives::make_box;
+
+    fn tilted_box_on_top(deg: f64) -> PolyMesh {
+        let mut b = make_box(4.0, 4.0, 4.0, 1);
+        b.rotate_deg(deg, 0.0, 0.0);
+        b.translate(Vec3::new(0.0, 0.0, 4.0));
+        b
+    }
+
+    #[test]
+    fn difference_of_identical_solids_is_empty() {
+        let a = make_box(0.2, 0.2, 0.2, 1);
+        let r = boolean_op(&a, &a.clone(), BoolOp::Difference, None, 2).unwrap();
+        assert!(r.faces.is_empty(), "A - A left {} faces", r.faces.len());
+    }
+
+    #[test]
+    fn intersect_of_identical_solids_is_the_solid() {
+        let a = make_box(0.2, 0.2, 0.2, 1);
+        let r = boolean_op(&a, &a.clone(), BoolOp::Intersect, None, 2).unwrap();
+        assert!((r.signed_volume() - 0.008).abs() < 1e-9);
+    }
+
+    #[test]
+    fn union_with_slightly_tilted_crossing_face_is_watertight() {
+        for deg in [0.01, 0.05, 0.2] {
+            let a = make_box(4.0, 4.0, 4.0, 1);
+            let r = boolean_op(&a, &tilted_box_on_top(deg), BoolOp::Union, None, 2).unwrap();
+            assert_eq!(count_bad_edges(&r), 0, "tilt {deg} deg: non-manifold union");
+            let expect = 128.0 - 8.0 * deg.to_radians().tan();
+            assert!((r.signed_volume() - expect).abs() < 1e-3, "tilt {deg}: vol {} vs {expect}", r.signed_volume());
+        }
+    }
 }

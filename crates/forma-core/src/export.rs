@@ -190,10 +190,11 @@ pub fn write_glb_bytes(mesh: &PolyMesh, yup: bool) -> Result<Vec<u8>, String> {
             }
             let escaped = mat.name.replace('\\', "\\\\").replace('"', "\\\"");
             s.push_str(&format!(
-                r#"{{"name":"{}","pbrMetallicRoughness":{{"baseColorFactor":[{},{},{},{}],"metallicFactor":{},"roughnessFactor":{}}}}}"#,
+                r#"{{"name":"{}","pbrMetallicRoughness":{{"baseColorFactor":[{},{},{},{}],"metallicFactor":{},"roughnessFactor":{}}}{}}}"#,
                 escaped,
                 mat.color[0], mat.color[1], mat.color[2], mat.color[3],
-                mat.metallic, mat.roughness
+                mat.metallic, mat.roughness,
+                if mat.color[3] < 1.0 { r#","alphaMode":"BLEND""# } else { "" }
             ));
         }
         s.push(']');
@@ -340,14 +341,18 @@ pub fn write_scene_glb_bytes(
                     let key = format!("{}:{:?}:{}:{}", mat.name, mat.color, mat.metallic, mat.roughness);
                     let mslot = *mat_dedup.entry(key).or_insert_with(|| {
                         let idx = gltf_materials.len();
-                        gltf_materials.push(serde_json::json!({
+                        let mut gm = serde_json::json!({
                             "name": mat.name,
                             "pbrMetallicRoughness": {
                                 "baseColorFactor": mat.color,
                                 "metallicFactor": mat.metallic,
                                 "roughnessFactor": mat.roughness
                             }
-                        }));
+                        });
+                        if mat.color[3] < 1.0 {
+                            gm["alphaMode"] = serde_json::json!("BLEND");
+                        }
+                        gltf_materials.push(gm);
                         idx
                     });
                     prim["material"] = serde_json::json!(mslot);
@@ -743,6 +748,64 @@ pub fn write_step(mesh: &PolyMesh, path: &Path) -> Result<(), String> {
 }
 
 /// Export by extension string (`glb`, `obj`, `stl`, `3mf`, `step`, `stp`) into memory bytes.
+/// Standalone Blender Python script (`blender -b -P file.py`) that rebuilds the mesh with its
+/// materials (Principled BSDF incl. alpha). Needs no Blender on the machine that generates it.
+pub fn write_bpy_script_bytes(mesh: &PolyMesh) -> Result<Vec<u8>, String> {
+    if mesh.faces.is_empty() {
+        return Err("cannot export empty mesh to Blender script".into());
+    }
+    let mut s = String::from("import bpy\nverts=[");
+    for v in &mesh.verts {
+        s.push_str(&format!("({},{},{}),", v.x, v.y, v.z));
+    }
+    s.push_str("]\nfaces=[");
+    for f in &mesh.faces {
+        s.push('(');
+        for vi in &f.verts {
+            s.push_str(&format!("{vi},"));
+        }
+        s.push_str("),");
+    }
+    s.push_str("]\nmat_idx=[");
+    let n_mats = mesh.materials.len();
+    for f in &mesh.faces {
+        let id = if n_mats == 0 { 0 } else { (f.mat_id as usize).min(n_mats - 1) };
+        s.push_str(&format!("{id},"));
+    }
+    s.push_str("]\nmats=[");
+    for m in &mesh.materials {
+        let name = m.name.replace('\\', "\\\\").replace('"', "\\\"");
+        s.push_str(&format!(
+            "(\"{name}\",({},{},{},{}),{},{}),",
+            m.color[0], m.color[1], m.color[2], m.color[3], m.metallic, m.roughness
+        ));
+    }
+    s.push_str(concat!(
+        "]\n",
+        "me=bpy.data.meshes.new('forma')\n",
+        "me.from_pydata(verts,[],faces)\n",
+        "me.update()\n",
+        "ob=bpy.data.objects.new('forma',me)\n",
+        "bpy.context.collection.objects.link(ob)\n",
+        "for n,c,m,r in mats:\n",
+        "    mt=bpy.data.materials.new(n)\n",
+        "    mt.use_nodes=True\n",
+        "    b=mt.node_tree.nodes.get('Principled BSDF')\n",
+        "    b.inputs['Base Color'].default_value=c\n",
+        "    b.inputs['Metallic'].default_value=m\n",
+        "    b.inputs['Roughness'].default_value=r\n",
+        "    b.inputs['Alpha'].default_value=c[3]\n",
+        "    if c[3]<1.0:\n",
+        "        if hasattr(mt,'surface_render_method'): mt.surface_render_method='BLENDED'\n",
+        "        if hasattr(mt,'blend_method'): mt.blend_method='BLEND'\n",
+        "    me.materials.append(mt)\n",
+        "if mats:\n",
+        "    me.polygons.foreach_set('material_index',mat_idx)\n",
+        "    me.update()\n",
+    ));
+    Ok(s.into_bytes())
+}
+
 pub fn export_mesh_bytes(mesh: &PolyMesh, ext: &str) -> Result<Vec<u8>, String> {
     match ext.trim_start_matches('.').to_lowercase().as_str() {
         "glb" => write_glb_bytes(mesh, false),
@@ -750,8 +813,9 @@ pub fn export_mesh_bytes(mesh: &PolyMesh, ext: &str) -> Result<Vec<u8>, String> 
         "stl" => write_stl_binary_bytes(mesh),
         "3mf" => write_3mf_bytes(mesh),
         "step" | "stp" => write_step_bytes(mesh),
+        "py" | "bpy" => write_bpy_script_bytes(mesh),
         other => Err(format!(
-            "unsupported export extension '.{other}' (supported: .glb, .obj, .stl, .3mf, .step)"
+            "unsupported export extension '.{other}' (supported: .glb, .obj, .stl, .3mf, .step, .py = Blender script)"
         )),
     }
 }
@@ -769,6 +833,7 @@ pub fn export_mesh(mesh: &PolyMesh, path: &Path) -> Result<(), String> {
         "stl" => write_stl_binary(mesh, path),
         "3mf" => write_3mf(mesh, path),
         "step" | "stp" => write_step(mesh, path),
-        _ => Err(format!("unsupported export extension '.{ext}' (supported: .glb, .obj, .stl, .3mf, .step)")),
+        "py" | "bpy" => std::fs::write(path, write_bpy_script_bytes(mesh)?).map_err(|e| format!("write {}: {e}", path.display())),
+        _ => Err(format!("unsupported export extension '.{ext}' (supported: .glb, .obj, .stl, .3mf, .step, .py = Blender script)")),
     }
 }
