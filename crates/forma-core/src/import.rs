@@ -10,6 +10,7 @@ use std::path::Path;
 
 const MAX_IMPORT_BYTES: usize = 32 * 1024 * 1024;
 const MAX_IMPORT_FACES: usize = 200_000;
+const MAX_NODE_VISITS: usize = 10_000; // glTF child lists may repeat a node: bound the expansion
 
 fn weld_key(v: Vec3) -> (i64, i64, i64) {
     (
@@ -262,7 +263,7 @@ pub fn read_glb_bytes(bytes: &[u8]) -> Result<PolyMesh, String> {
         let clen = u32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]]) as usize;
         let ctype = u32::from_le_bytes([bytes[off + 4], bytes[off + 5], bytes[off + 6], bytes[off + 7]]);
         off += 8;
-        if off + clen > bytes.len() {
+        if off.checked_add(clen).is_none_or(|end| end > bytes.len()) {
             return Err("GLB chunk length out of bounds".into());
         }
         let chunk = &bytes[off..off + clen];
@@ -303,9 +304,14 @@ pub fn read_glb_bytes(bytes: &[u8]) -> Result<PolyMesh, String> {
                 stack.push((i, mat4_identity(), 0));
             }
         }
+        let mut visits = 0usize;
         while let Some((ni, parent_m, depth)) = stack.pop() {
             if depth > 64 || ni >= nodes.len() {
                 continue;
+            }
+            visits += 1;
+            if visits > MAX_NODE_VISITS {
+                return Err(format!("GLB node graph exceeds {MAX_NODE_VISITS} node visits"));
             }
             let local = node_local_matrix(&nodes[ni]);
             let world = mat4_mul(&parent_m, &local);
@@ -315,6 +321,9 @@ pub fn read_glb_bytes(bytes: &[u8]) -> Result<PolyMesh, String> {
             if let Some(ch) = nodes[ni].get("children").and_then(|v| v.as_array()) {
                 for c in ch {
                     if let Some(ci) = c.as_u64() {
+                        if stack.len() >= MAX_NODE_VISITS {
+                            return Err(format!("GLB node graph exceeds {MAX_NODE_VISITS} pending nodes"));
+                        }
                         stack.push((ci as usize, world, depth + 1));
                     }
                 }
@@ -347,10 +356,11 @@ pub fn read_glb_bytes(bytes: &[u8]) -> Result<PolyMesh, String> {
             let pos_bv_i = pos_acc.get("bufferView").and_then(|v| v.as_u64()).ok_or("GLB POSITION missing bufferView")? as usize;
             let pos_bv = buffer_views.get(pos_bv_i).ok_or("GLB POSITION bufferView OOB")?;
             let pos_count = pos_acc.get("count").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-            let pos_off = pos_bv.get("byteOffset").and_then(|v| v.as_u64()).unwrap_or(0) as usize
-                + pos_acc.get("byteOffset").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+            let pos_off = (pos_bv.get("byteOffset").and_then(|v| v.as_u64()).unwrap_or(0) as usize)
+                .saturating_add(pos_acc.get("byteOffset").and_then(|v| v.as_u64()).unwrap_or(0) as usize);
             let pos_stride = pos_bv.get("byteStride").and_then(|v| v.as_u64()).unwrap_or(12) as usize;
-            if pos_stride < 12 || pos_count == 0 || pos_off + (pos_count - 1) * pos_stride + 12 > bin.len() {
+            let pos_end = pos_count.saturating_sub(1).checked_mul(pos_stride).and_then(|n| n.checked_add(pos_off)).and_then(|n| n.checked_add(12));
+            if pos_stride < 12 || pos_count == 0 || pos_end.is_none_or(|e| e > bin.len()) {
                 return Err("GLB POSITION buffer slice out of bounds".into());
             }
 
@@ -406,15 +416,15 @@ pub fn read_glb_bytes(bytes: &[u8]) -> Result<PolyMesh, String> {
                 let idx_bv = buffer_views.get(idx_bv_i).ok_or("GLB indices bufferView OOB")?;
                 let count = idx_acc.get("count").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
                 let ctype = idx_acc.get("componentType").and_then(|v| v.as_u64()).unwrap_or(5123);
-                let ioff = idx_bv.get("byteOffset").and_then(|v| v.as_u64()).unwrap_or(0) as usize
-                    + idx_acc.get("byteOffset").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                let ioff = (idx_bv.get("byteOffset").and_then(|v| v.as_u64()).unwrap_or(0) as usize)
+                    .saturating_add(idx_acc.get("byteOffset").and_then(|v| v.as_u64()).unwrap_or(0) as usize);
                 let elem_sz = match ctype {
                     5121 => 1usize,
                     5123 => 2usize,
                     5125 => 4usize,
                     other => return Err(format!("GLB unsupported index componentType {other}")),
                 };
-                if ioff + count * elem_sz > bin.len() {
+                if count.checked_mul(elem_sz).and_then(|n| n.checked_add(ioff)).is_none_or(|e| e > bin.len()) {
                     return Err("GLB indices buffer out of bounds".into());
                 }
                 let mut v = Vec::with_capacity(count);
@@ -475,4 +485,72 @@ pub fn import_mesh(path: &Path) -> Result<PolyMesh, String> {
         .unwrap_or("");
     let bytes = std::fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
     import_mesh_bytes(&bytes, ext)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn glb(json: &str, bin: &[u8]) -> Vec<u8> {
+        let mut j = json.as_bytes().to_vec();
+        while j.len() % 4 != 0 { j.push(b' '); }
+        let mut b = bin.to_vec();
+        while b.len() % 4 != 0 { b.push(0); }
+        let total = 12 + 8 + j.len() + 8 + b.len();
+        let mut o = Vec::new();
+        o.extend(0x4654_6C67u32.to_le_bytes());
+        o.extend(2u32.to_le_bytes());
+        o.extend((total as u32).to_le_bytes());
+        o.extend((j.len() as u32).to_le_bytes());
+        o.extend(0x4E4F_534Au32.to_le_bytes());
+        o.extend(&j);
+        o.extend((b.len() as u32).to_le_bytes());
+        o.extend(0x004E_4942u32.to_le_bytes());
+        o.extend(&b);
+        o
+    }
+
+    fn tri_bin() -> Vec<u8> {
+        [0f32, 0., 0., 1., 0., 0., 0., 1., 0.].iter().flat_map(|f| f.to_le_bytes()).collect()
+    }
+
+    fn json(node_extra: &str, acc_off: u64) -> String {
+        format!(r#"{{"asset":{{"version":"2.0"}},"nodes":[{node_extra}],"meshes":[{{"primitives":[{{"attributes":{{"POSITION":0}}}}]}}],
+        "accessors":[{{"bufferView":0,"byteOffset":{acc_off},"count":3,"componentType":5126,"type":"VEC3"}}],
+        "bufferViews":[{{"buffer":0,"byteLength":36}}]}}"#)
+    }
+
+    #[test]
+    fn glb_valid_triangle_imports() {
+        let g = glb(&json(r#"{"mesh":0}"#, 0), &tri_bin());
+        assert_eq!(read_glb_bytes(&g).unwrap().faces.len(), 1);
+    }
+
+    #[test]
+    fn glb_huge_accessor_offset_errors_not_panics() {
+        let g = glb(&json(r#"{"mesh":0}"#, u64::MAX - 4), &tri_bin());
+        assert!(read_glb_bytes(&g).is_err());
+    }
+
+    #[test]
+    fn glb_repeated_children_graph_is_rejected() {
+        // each of 12 nodes lists the next one 8 times: 8^12 instances without a cap
+        let kids = "1,1,1,1,1,1,1,1";
+        let mut nodes = Vec::new();
+        for i in 0..12 {
+            nodes.push(if i == 11 { r#"{"mesh":0}"#.to_string() } else {
+                format!(r#"{{"children":[{}]}}"#, kids.replace('1', &(i + 1).to_string()))
+            });
+        }
+        let g = glb(&json(&nodes.join(","), 0), &tri_bin());
+        assert!(read_glb_bytes(&g).is_err());
+    }
+
+    #[test]
+    fn glb_wide_children_array_is_rejected() {
+        let kids = vec!["1"; 20_000].join(",");
+        let nodes = format!(r#"{{"children":[{kids}]}},{{"mesh":0}}"#);
+        let g = glb(&json(&nodes, 0), &tri_bin());
+        assert!(read_glb_bytes(&g).is_err());
+    }
 }
