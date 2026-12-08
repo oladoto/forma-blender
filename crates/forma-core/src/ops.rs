@@ -4,7 +4,7 @@
 
 use crate::boolean::{boolean_op, BoolOp};
 use crate::math::Vec3;
-use crate::mesh::{edge_key, Face, PolyMesh};
+use crate::mesh::{edge_key, Face, LineageId, PolyMesh};
 use crate::primitives::make_extrude_2d;
 use crate::selector::{EdgeSelector, FaceSelector};
 use smallvec::{smallvec, SmallVec};
@@ -710,6 +710,9 @@ fn bevel_general_polyhedron(
     Ok(out)
 }
 
+/// Upper bound on faces a single subdivision step may produce (stays under the scene face budget so agents get a note instead of an error).
+pub const SUBSURF_MAX_FACES: usize = 150_000;
+
 /// Exact Catmull-Clark subdivision (`levels` iterations) on closed manifold polyhedral meshes.
 pub fn subsurf_catmull_clark(mesh: &PolyMesh, levels: usize, op_id: u32) -> PolyMesh {
     subsurf_catmull_clark_creased(mesh, levels, None, op_id)
@@ -724,12 +727,24 @@ pub fn subsurf_catmull_clark_creased(
     crease_deg: Option<f64>,
     op_id: u32,
 ) -> PolyMesh {
+    subsurf_budgeted(mesh, levels, crease_deg, op_id).0
+}
+
+/// Like `subsurf_catmull_clark_creased` but also returns how many subdivision steps actually ran.
+pub fn subsurf_budgeted(mesh: &PolyMesh, levels: usize, crease_deg: Option<f64>, op_id: u32) -> (PolyMesh, usize) {
     let cos_thresh = crease_deg.map(|d| d.to_radians().cos());
     let mut curr = mesh.clone();
+    let mut done = 0;
     for _ in 0..levels.min(4) {
+        // One step yields one quad per face corner; stop before the output exceeds the budget.
+        let next_faces: usize = curr.faces.iter().map(|f| f.verts.len()).sum();
+        if next_faces > SUBSURF_MAX_FACES {
+            break;
+        }
         curr = catmull_clark_step(&curr, cos_thresh, op_id);
+        done += 1;
     }
-    curr
+    (curr, done)
 }
 
 /// Zero-HashMap, sort-based Catmull-Clark subdivision step (with optional sharp-crease preservation).
@@ -1023,11 +1038,11 @@ pub fn decimate_mesh(
     let ratio = target_ratio.clamp(0.05, 1.0);
     // Triangulate into working mesh
     let mut verts: Vec<Vec3> = mesh.verts.clone();
-    let mut tris: Vec<([usize; 3], u16, SmallVec<[String; 2]>)> = Vec::new();
+    let mut tris: Vec<([usize; 3], u16, SmallVec<[String; 2]>, LineageId, u32)> = Vec::new();
     for (fi, f) in mesh.faces.iter().enumerate() {
         for tri in mesh.triangulate_face(fi) {
             if tri[0] != tri[1] && tri[1] != tri[2] && tri[2] != tri[0] {
-                tris.push((tri, f.mat_id, f.tags.clone()));
+                tris.push((tri, f.mat_id, f.tags.clone(), f.lineage, f.op_id));
             }
         }
     }
@@ -1068,7 +1083,7 @@ pub fn decimate_mesh(
     let mut alive_tri = vec![true; tris.len()];
     let mut alive_vert = vec![true; verts.len()];
 
-    for (ti, (t, _, _)) in tris.iter().enumerate() {
+    for (ti, (t, _, _, _, _)) in tris.iter().enumerate() {
         let p0 = verts[t[0]];
         let p1 = verts[t[1]];
         let p2 = verts[t[2]];
@@ -1162,7 +1177,7 @@ pub fn decimate_mesh(
     let mut seen_edges: HashSet<(usize, usize)> = HashSet::with_capacity(tris.len() * 2);
     let mut heap: BinaryHeap<EdgeItem> = BinaryHeap::with_capacity(tris.len() * 2);
 
-    for (t, _, _) in &tris {
+    for (t, _, _, _, _) in &tris {
         for &(a, b) in &[(t[0], t[1]), (t[1], t[2]), (t[2], t[0])] {
             let e = if a < b { (a, b) } else { (b, a) };
             if seen_edges.insert(e) {
@@ -1280,8 +1295,9 @@ pub fn decimate_mesh(
     // Compact live vertices and triangles into output PolyMesh
     let mut out = PolyMesh::new();
     out.materials = mesh.materials.clone();
+    out.next_lineage = mesh.next_lineage;
     let mut remap: Vec<Option<usize>> = vec![None; verts.len()];
-    for (ti, (t, mat_id, tags)) in tris.into_iter().enumerate() {
+    for (ti, (t, mat_id, tags, lineage, src_op)) in tris.into_iter().enumerate() {
         if !alive_tri[ti] { continue; }
         let mut nv = SmallVec::<[usize; 4]>::new();
         for vi in t {
@@ -1295,9 +1311,12 @@ pub fn decimate_mesh(
             };
             nv.push(mapped);
         }
-        let fi = out.add_face(nv, op_id, None);
-        out.faces[fi].mat_id = mat_id;
-        out.faces[fi].tags = tags;
+        // keep the source face lineage/op so selectors and `diff` still trace back after LOD reduction
+        let _ = op_id;
+        let mut f = crate::mesh::Face::new(nv, lineage, src_op);
+        f.mat_id = mat_id;
+        f.tags = tags;
+        out.faces.push(f);
     }
     out.ensure_outward_winding();
     Ok(out)

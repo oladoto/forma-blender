@@ -404,3 +404,42 @@ pub fn bisect_mesh(
 
     boolean_op(mesh, &cutter, BoolOp::Difference, Some("bisect"), op_id)
 }
+
+/// Taubin (shrink-free) smoothing: `iters` passes of lambda/mu uniform Laplacian.
+/// Topology is untouched, so watertightness is preserved; volume changes only slightly.
+pub fn relax(mesh: &PolyMesh, iters: usize, factor: f64) -> PolyMesh {
+    let mut m = mesh.clone();
+    let n = m.verts.len();
+    let mut nbrs: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for f in &m.faces {
+        let k = f.verts.len();
+        for i in 0..k {
+            let (a, b) = (f.verts[i], f.verts[(i + 1) % k]);
+            nbrs[a].push(b);
+            nbrs[b].push(a);
+        }
+    }
+    for v in &mut nbrs {
+        v.sort_unstable();
+        v.dedup();
+    }
+    let lambda = factor.clamp(0.0, 1.0);
+    let mu = -lambda * 1.05; // slightly stronger than lambda to cancel shrinkage
+    for _ in 0..iters {
+        for w in [lambda, mu] {
+            let old: Vec<Vec3> = m.verts.clone();
+            for i in 0..n {
+                if nbrs[i].is_empty() {
+                    continue;
+                }
+                let mut avg = Vec3::new(0.0, 0.0, 0.0);
+                for &j in &nbrs[i] {
+                    avg = avg + old[j];
+                }
+                avg = avg * (1.0 / nbrs[i].len() as f64);
+                m.verts[i] = old[i] + (avg - old[i]) * w;
+            }
+        }
+    }
+    m
+}

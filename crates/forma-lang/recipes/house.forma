@@ -1,0 +1,16 @@
+walls = box(4.0, 3.0, 2.4, z0=0)
+  | cut(box(0.9, 0.3, 1.9, at=(0.0, -1.5, 0.95)))
+  | cut(box(0.8, 0.3, 0.7, at=[(-1.2, -1.5, 1.4), (1.2, -1.5, 1.4)]))
+  | mat("plaster", color=(0.93, 0.88, 0.78), metallic=0.0, roughness=0.85)
+roof = loft([
+    (2.4, [(-2.3, -1.8), (2.3, -1.8), (2.3, 1.8), (-2.3, 1.8)]),
+    (3.5, [(-0.4, -0.1), (0.4, -0.1), (0.4, 0.1), (-0.4, 0.1)])
+  ])
+  | mat("roof_tiles", color=(0.62, 0.2, 0.14), metallic=0.0, roughness=0.7)
+door = box(0.86, 0.08, 1.86, at=(0.0, -1.46, 0.95))
+  | mat("door_blue", color=(0.15, 0.3, 0.6), metallic=0.0, roughness=0.5)
+glass = box(0.76, 0.06, 0.66, at=[(-1.2, -1.47, 1.4), (1.2, -1.47, 1.4)])
+  | mat("window_glass", color=(0.5, 0.75, 0.9), metallic=0.0, roughness=0.05, alpha=0.4)
+chimney = box(0.4, 0.4, 1.2, at=(1.2, 0.6, 3.0))
+  | mat("brick", color=(0.55, 0.25, 0.2), metallic=0.0, roughness=0.9)
+house = walls | add(roof) | add(door) | add(glass) | add(chimney)

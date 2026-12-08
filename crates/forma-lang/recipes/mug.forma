@@ -1,0 +1,4 @@
+mug = cyl(0.04, 0.095, segs=64, z0=0)
+  | add(arc_tube(center=(0.038, 0, 0.05), rx=0.028, rz=0.032, start=-90, end=90, r=0.0055))
+  | cut(cyl(0.0355, 0.095, segs=64, z0=0.006))
+  | mat("glazed_blue", color=(0.16, 0.38, 0.72), metallic=0.0, roughness=0.3)

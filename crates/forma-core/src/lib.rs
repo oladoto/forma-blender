@@ -10,6 +10,7 @@
 //! - Native binary GLB (glTF 2.0), OBJ, and binary STL export
 
 pub mod boolean;
+pub mod critique;
 pub mod curves;
 pub mod deform;
 pub mod export;

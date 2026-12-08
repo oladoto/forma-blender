@@ -150,6 +150,28 @@ enum Val {
     Mesh(PolyMesh),
 }
 
+/// Resolve `pivot=` for rot/scale: `origin` (default), `center` (bbox centre), `base` (bbox bottom
+/// centre) or an explicit `(x,y,z)`.
+fn pivot_point(mesh: &PolyMesh, kw: &std::collections::HashMap<String, Val>, ctx: &str) -> Result<Vec3, String> {
+    let Some(v) = kw.get("pivot").or_else(|| kw.get("about")) else {
+        return Ok(Vec3::ZERO);
+    };
+    let bb = mesh.aabb();
+    match v {
+        Val::Str(s) => match s.as_str() {
+            "origin" => Ok(Vec3::ZERO),
+            "center" | "centre" if bb.is_valid() => Ok(bb.center()),
+            "base" | "bottom" if bb.is_valid() => {
+                let c = bb.center();
+                Ok(Vec3::new(c.x, c.y, bb.min.z))
+            }
+            "center" | "centre" | "base" | "bottom" => Ok(Vec3::ZERO),
+            other => Err(format!("{ctx}: pivot '{other}' (use origin|center|base|(x,y,z))")),
+        },
+        other => other.as_vec3(ctx),
+    }
+}
+
 impl Val {
     fn as_num(&self, ctx: &str) -> Result<f64, String> {
         match self {
@@ -460,6 +482,9 @@ impl<'a> Parser<'a> {
                                 | "z"
                                 | "min"
                                 | "center"
+                                | "centre"
+                                | "base"
+                                | "origin"
                                 | "mid"
                                 | "max"
                         ) {
@@ -564,6 +589,15 @@ impl<'a> Parser<'a> {
                 self.scene.push_note(rep.summary("a", "b"));
                 return Ok(Val::Num(rep.min_distance));
             }
+            "critique" => {
+                let m = pos.first().or_else(|| kw.get("part")).ok_or(format!("{ctx}: missing part"))?.as_mesh(&ctx)?;
+                let notes = forma_core::critique::critique(&m);
+                let loose = notes.iter().filter(|n| !n.starts_with("OK")).count();
+                for n in notes {
+                    self.scene.push_note(format!("critique: {n}"));
+                }
+                return Ok(Val::Num(loose as f64));
+            }
             "section" => {
                 let m = pos.first().or_else(|| kw.get("part")).ok_or(format!("{ctx}: missing part"))?.as_mesh(&ctx)?;
                 let z = get_num(1, "z", Some(0.0))?;
@@ -595,7 +629,7 @@ impl<'a> Parser<'a> {
             | "extrude" | "inset" | "subsurf" | "subdiv" | "move" | "translate" | "rot"
             | "rotate" | "scale" | "align_z0" | "align" | "on" | "place_on" | "mirror"
             | "pattern_linear" | "pattern_radial" | "array" | "radial"
-            | "mat" | "material" | "color" => {
+            | "mat" | "material" | "color" | "gradient" => {
                 if pos.is_empty() {
                     return Err(format!("{ctx}: requires target mesh as first argument (or use `mesh | {name}(...)`)"));
                 }
@@ -881,6 +915,8 @@ impl<'a> Parser<'a> {
                     _ => BoolOp::Difference,
                 };
                 let other_mesh = pos.first().or_else(|| kw.get("other")).ok_or(format!("{ctx}: missing operand"))?.as_mesh(&ctx)?;
+                let has_vcols = |m: &PolyMesh| m.faces.iter().any(|f| !f.vcols.is_empty());
+                let had_vcols = has_vcols(&mesh) || has_vcols(&other_mesh);
                 let placements = if let Some(at) = kw.get("at") {
                     let pts = at.as_vec3_list(&ctx)?;
                     if pts.len() > MAX_BATCH_POINTS {
@@ -910,6 +946,9 @@ impl<'a> Parser<'a> {
                     }
                     mesh = forma_core::boolean::boolean_op(&mesh, &inst, kind, None, op_id)
                         .map_err(|e| format!("{ctx}: {e}"))?;
+                }
+                if had_vcols && mesh.faces.iter().any(|f| f.vcols.len() != f.verts.len()) {
+                    self.scene.push_note(format!("{op_name}: gradient vertex colors are dropped by booleans; apply `gradient` after the last add/cut/intersect"));
                 }
                 Ok(mesh)
             }
@@ -970,7 +1009,11 @@ impl<'a> Parser<'a> {
                 } else {
                     None
                 };
-                Ok(forma_core::ops::subsurf_catmull_clark_creased(&mesh, lv, crease_deg, op_id))
+                let (out, done) = forma_core::ops::subsurf_budgeted(&mesh, lv, crease_deg, op_id);
+                if done < lv.min(4) {
+                    self.scene.push_note(format!("subsurf: ran {done} of {} levels (face budget {}); use fewer levels or a coarser base", lv.min(4), forma_core::ops::SUBSURF_MAX_FACES));
+                }
+                Ok(out)
             }
             "move" | "translate" => {
                 let v = if pos.len() == 1 {
@@ -989,14 +1032,20 @@ impl<'a> Parser<'a> {
                 let rx = pos.first().map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.0);
                 let ry = pos.get(1).map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.0);
                 let rz = pos.get(2).map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.0);
+                let pv = pivot_point(&mesh, &kw, &ctx)?;
+                mesh.translate(-pv);
                 mesh.rotate_deg(rx, ry, rz);
+                mesh.translate(pv);
                 Ok(mesh)
             }
             "scale" => {
                 let sx = pos.first().ok_or(format!("{ctx}: missing scale"))?.as_num(&ctx)?;
                 let sy = pos.get(1).map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(sx);
                 let sz = pos.get(2).map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(sy);
+                let pv = pivot_point(&mesh, &kw, &ctx)?;
+                mesh.translate(-pv);
                 mesh.scale(Vec3::new(sx, sy, sz));
+                mesh.translate(pv);
                 Ok(mesh)
             }
             "align_z0" => {
@@ -1030,13 +1079,77 @@ impl<'a> Parser<'a> {
                 let metallic = kw.get("metallic").or_else(|| kw.get("m")).or_else(|| pos.get(2)).map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.1) as f32;
                 let roughness = kw.get("roughness").or_else(|| kw.get("r")).or_else(|| pos.get(3)).map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.5) as f32;
                 let tag_filter = kw.get("faces").or_else(|| kw.get("tag")).map(|v| v.as_str(&ctx)).transpose()?;
+                let alpha = kw.get("alpha").or_else(|| kw.get("opacity")).map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(1.0) as f32;
                 let mat = forma_core::Material {
                     name: mname,
-                    color: [col_v.x as f32, col_v.y as f32, col_v.z as f32, 1.0],
+                    color: [col_v.x as f32, col_v.y as f32, col_v.z as f32, alpha.clamp(0.0, 1.0)],
                     metallic: metallic.clamp(0.0, 1.0),
                     roughness: roughness.clamp(0.0, 1.0),
                 };
                 mesh.assign_material(mat, tag_filter);
+                Ok(mesh)
+            }
+            "gradient" => {
+                // gradient(from=(r,g,b), to=(r,g,b), axis=z, steps=24, variants=0, jitter=0.06, alpha=1)
+                let c0 = kw.get("from").or_else(|| pos.first()).ok_or(format!("{ctx}: missing from color"))?.as_vec3(&ctx)?;
+                let c1 = kw.get("to").or_else(|| pos.get(1)).ok_or(format!("{ctx}: missing to color"))?.as_vec3(&ctx)?;
+                let ax = kw.get("axis").map(|v| v.as_str(&ctx)).transpose()?.and_then(|s| s.chars().next()).unwrap_or('z');
+                let ai = match ax { 'x' => 0, 'y' => 1, _ => 2 };
+                let steps = kw.get("steps").map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(24.0).clamp(2.0, 64.0) as usize;
+                let variants = kw.get("variants").map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.0).clamp(0.0, 4.0) as u64;
+                let jitter = kw.get("jitter").map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.06) as f32;
+                let alpha = kw.get("alpha").map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(1.0).clamp(0.0, 1.0) as f32;
+                let metallic = kw.get("metallic").map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.1).clamp(0.0, 1.0) as f32;
+                let roughness = kw.get("roughness").map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.5).clamp(0.0, 1.0) as f32;
+                let comp = |v: Vec3| [v.x, v.y, v.z][ai];
+                let (lo, hi) = mesh.verts.iter().fold((f64::MAX, f64::MIN), |(l, h), v| (l.min(comp(*v)), h.max(comp(*v))));
+                let span = (hi - lo).max(1e-9);
+                if kw.get("steps").is_none() {
+                    // smooth: per-corner vertex colors (COLOR_0 / Blender color attribute) on one white material
+                    mesh.assign_material(
+                        forma_core::Material { name: "gradient".into(), color: [1.0, 1.0, 1.0, alpha], metallic, roughness },
+                        None,
+                    );
+                    let verts = mesh.verts.clone();
+                    for f in &mut mesh.faces {
+                        let var = if variants > 1 { (f.lineage.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 40) % variants } else { 0 };
+                        let off = if variants > 1 { (var as f32 / (variants - 1) as f32 * 2.0 - 1.0) * jitter } else { 0.0 };
+                        f.vcols = f.verts.iter().map(|&vi| {
+                            let tt = ((comp(verts[vi]) - lo) / span).clamp(0.0, 1.0);
+                            let ch = |a: f64, b: f64| ((a + (b - a) * tt) as f32 + off).clamp(0.0, 1.0);
+                            [ch(c0.x, c1.x), ch(c0.y, c1.y), ch(c0.z, c1.z)]
+                        }).collect();
+                    }
+                    return Ok(mesh);
+                }
+                if mesh.materials.is_empty() {
+                    mesh.materials.push(forma_core::Material::default());
+                }
+                let mut slots: std::collections::HashMap<(usize, u64), u16> = Default::default();
+                for fi in 0..mesh.faces.len() {
+                    let t = ((comp(mesh.face_centroid(fi)) - lo) / span).clamp(0.0, 1.0);
+                    let band = (t * (steps - 1) as f64).round() as usize;
+                    // variants: deterministic per-face shade offset in {-1..1}*jitter, hashed from lineage
+                    let var = if variants > 0 { mesh.faces[fi].lineage.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 40 } else { 0 } % (variants.max(1));
+                    let id = match slots.get(&(band, var)) {
+                        Some(&id) => id,
+                        None => {
+                            let tt = band as f64 / (steps - 1) as f64;
+                            let off = if variants > 1 { (var as f32 / (variants - 1) as f32 * 2.0 - 1.0) * jitter } else { 0.0 };
+                            let ch = |a: f64, b: f64| ((a + (b - a) * tt) as f32 + off).clamp(0.0, 1.0);
+                            let mat = forma_core::Material {
+                                name: format!("grad_{band}_{var}"),
+                                color: [ch(c0.x, c1.x), ch(c0.y, c1.y), ch(c0.z, c1.z), alpha],
+                                metallic,
+                                roughness,
+                            };
+                            let id = mesh.add_material(mat);
+                            slots.insert((band, var), id);
+                            id
+                        }
+                    };
+                    mesh.faces[fi].mat_id = id;
+                }
                 Ok(mesh)
             }
             "color" => {
@@ -1141,6 +1254,25 @@ impl<'a> Parser<'a> {
                 let vs = kw.get("voxel_size").or_else(|| kw.get("size")).or_else(|| pos.first())
                     .map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.0);
                 forma_core::remesh::remesh_voxel(&mesh, vs, op_id).map_err(|e| format!("{ctx}: {e}"))
+            }
+            // Game physics proxy: `collider("box")` = bounding box, `collider(faces=48)` = decimated hull-ish proxy.
+            "collider" => {
+                let kind = kw.get("kind").or_else(|| pos.first()).map(|v| v.as_str(&ctx).map(str::to_string)).transpose()?;
+                if kind.as_deref() == Some("box") {
+                    let bb = mesh.aabb();
+                    let s = bb.size();
+                    let mut b = forma_core::primitives::make_box(s.x, s.y, s.z, op_id);
+                    b.translate(bb.center());
+                    Ok(b)
+                } else {
+                    let faces = kw.get("faces").map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(64.0).max(8.0) as usize;
+                    forma_core::ops::decimate_mesh(&mesh, 0.0, Some(faces), op_id).map_err(|e| format!("{ctx}: {e}"))
+                }
+            }
+            "relax" => {
+                let iters = kw.get("iters").or_else(|| pos.first()).map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(5.0).clamp(0.0, 200.0) as usize;
+                let factor = kw.get("factor").or_else(|| pos.get(1)).map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.5);
+                Ok(forma_core::remesh::relax(&mesh, iters, factor))
             }
             "bisect" => {
                 let n = kw.get("normal").or_else(|| pos.first())

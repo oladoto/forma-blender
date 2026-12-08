@@ -22,6 +22,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 const VERSION: &str = "0.4.0";
+const MAX_LINE_BYTES: u64 = 8192;
 const MAX_BODY_BYTES: usize = 16 * 1024 * 1024; // 16 MB request cap
 
 struct Config {
@@ -38,7 +39,8 @@ fn parse_args() -> Config {
     let mut workers = std::env::var("FORMA_WORKERS")
         .ok()
         .and_then(|s| s.parse().ok())
-        .unwrap_or(default_workers);
+        .unwrap_or(default_workers)
+        .clamp(1, 64);
 
     let mut i = 0;
     while i < args.len() {
@@ -322,6 +324,11 @@ fn handle_process(body: &[u8]) -> HttpResponse {
     }
 }
 
+/// Read one line, at most MAX_LINE_BYTES (a longer line is truncated and fails parsing downstream).
+fn read_line_capped(reader: &mut BufReader<TcpStream>, line: &mut String) -> usize {
+    reader.by_ref().take(MAX_LINE_BYTES).read_line(line).unwrap_or(0)
+}
+
 fn handle_connection(mut stream: TcpStream, workers: usize) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(15)));
@@ -332,7 +339,11 @@ fn handle_connection(mut stream: TcpStream, workers: usize) {
     });
 
     let mut req_line = String::new();
-    if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
+    if read_line_capped(&mut reader, &mut req_line) == 0 {
+        return;
+    }
+    if !req_line.ends_with('\n') {
+        HttpResponse::json(414, "URI Too Long", json!({ "error": "request line too long" })).write_to(&mut stream);
         return;
     }
     let parts: Vec<&str> = req_line.split_whitespace().collect();
@@ -346,8 +357,12 @@ fn handle_connection(mut stream: TcpStream, workers: usize) {
     let mut headers: HashMap<String, String> = HashMap::new();
     loop {
         let mut line = String::new();
-        if reader.read_line(&mut line).unwrap_or(0) == 0 {
+        if read_line_capped(&mut reader, &mut line) == 0 {
             break;
+        }
+        if !line.ends_with('\n') {
+            HttpResponse::json(431, "Request Header Fields Too Large", json!({ "error": "header line too long" })).write_to(&mut stream);
+            return;
         }
         let trimmed = line.trim();
         if trimmed.is_empty() {
